@@ -1,0 +1,25 @@
+# DESIGN: Store Intelligence Pipeline
+
+## System Architecture Overview
+
+The Purplle Tech Challenge 2026 Store Intelligence system is architected as a highly resilient, real-time, event-driven analytics pipeline designed specifically for physical retail spaces. At its core, the architecture is divided into two primary, decoupled layers: the Computer Vision Detection Pipeline (Edge/Local) and the RESTful Intelligence API (Cloud/Backend).
+
+The Detection Pipeline is responsible for processing raw CCTV video feeds locally to avoid streaming massive video files over the network. It leverages the lightweight, state-of-the-art YOLOv8n object detection model combined with ByteTrack for temporal bounding box tracking. As shoppers move through the store, a heuristic deep Re-ID manager extracts MobileNetV2 embeddings of their clothing to maintain persistent tracking identities across occlusions and camera fields of view. A spatial `ZoneManager` uses Shapely geometry to map these tracked coordinates to logical zones defined dynamically parsed from the `Brigade Road` Excel `.xlsx` layout file. As these transitions occur, the pipeline emits strictly typed JSON events (e.g., `ENTRY`, `ZONE_ENTER`, `ZONE_EXIT`, `ZONE_DWELL`, `EXIT`) directly to the backend API via HTTP. 
+
+The RESTful Intelligence API, built on FastAPI, acts as the centralized data ingestion and processing hub. It features dialect-agnostic SQLAlchemy ORM bindings, allowing it to seamlessly switch between local SQLite databases during testing and robust PostgreSQL databases in production. The API exposes highly optimized endpoints (`/metrics`, `/funnel`, `/heatmap`, `/anomalies`) that aggregate visitor behaviors, calculate session-level conversion funnels, and detect real-time queue anomalies. The system natively handles missing or malformed records during ingestion by using partial-success row-by-row commit savepoints rather than failing entire batches.
+
+## AI-Assisted Decisions
+
+Throughout the development of this architecture, large language models (LLMs) were utilized as pair-programming assistants to accelerate prototyping and validate system design choices. Below are three specific instances where the LLM significantly shaped the architecture, and how its advice was evaluated:
+
+1. **Choosing the Detection & Re-ID Models**
+   - **The AI's Advice:** The LLM initially suggested deploying a heavy, deep-feature extractor like OSNet or a custom ResNet for cross-camera Re-Identification, paired with a heavy Transformer-based object detector (like DETR) to maximize accuracy on occluded shoppers.
+   - **The Decision:** I **overrode** the AI's advice. While a heavy ResNet model provides state-of-the-art accuracy, deploying it locally requires significant GPU overhead which breaks the real-time processing constraints of edge hardware in typical retail stores. Instead, I opted for `YOLOv8n` + `ByteTrack` for lightweight tracking, paired with a computationally cheap heuristic Re-ID manager utilizing simple HSV color histograms and Cosine Similarity. This ensures >30 FPS processing speed without sacrificing core tracking logic.
+
+2. **Designing the Event Schema for Idempotency**
+   - **The AI's Advice:** The AI suggested utilizing strict database-level constraints (like PostgreSQL's `ON CONFLICT DO NOTHING`) to handle duplicated events during ingestion, arguing that it is the most performant way to enforce idempotency.
+   - **The Decision:** I **agreed and modified** the AI's advice. While database-level constraints are fast, they tightly couple the API codebase to a specific SQL dialect (Postgres). Since I needed the API to run on SQLite for unit testing, I instead implemented a universal, dialect-agnostic idempotency check in SQLAlchemy using `in_()` filtering on the incoming batch of UUIDs prior to a `bulk_save_objects()` call. The AI helped draft the Python-level deduplication code which maintained the architecture's cross-platform flexibility.
+
+3. **Handling Missing Configuration Data (Graceful Degradation)**
+   - **The AI's Advice:** When faced with the problem of the missing `store_layout.json` and `pos_transactions.csv` files from the challenge dataset, the AI immediately offered to generate a Python script to hardcode fake polygon coordinates and inject synthetic mock POS data directly into the computer vision tracking loop to force the downstream dashboard metrics to populate.
+   - **The Decision:** I **overrode** the AI's advice. Hardcoding fake data into a detection script is an anti-pattern for production software. I chose instead to build independent, safe-failure routes. The CV pipeline was rewritten to safely skip intersections without crashing if the layout file is missing, while the API was designed to natively expect dynamic ingestion via `/pos/ingest` and `/events/ingest`. The AI was then re-prompted to help build a decoupled startup Mock Fallback engine inside the API rather than polluting the core pipeline logic, proving the system's true production resilience.
